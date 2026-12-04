@@ -877,6 +877,79 @@ impl SqliteStore {
         Ok(count)
     }
 
+    /// Prune raw activity heartbeat samples captured prior to the cutoff.
+    ///
+    /// The 5s activity heartbeat produces one `activity_samples` row per tick.
+    /// Those rows are the source of truth for the *current* interval only;
+    /// keeping months of them makes the table (and its three indexes) grow
+    /// without bound. Segments in `activity_segments` already carry the
+    /// aggregated result, so dropping old samples loses no history.
+    pub fn prune_activity_samples_before(&self, cutoff: DateTime<Utc>) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Other("lock poisoned".into()))?;
+        let cutoff_ms = cutoff.timestamp_millis();
+        let count = conn
+            .execute(
+                "DELETE FROM activity_samples WHERE captured_ms < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(StoreError::db)?;
+        Ok(count)
+    }
+
+    /// Prune heartbeat-derived activity segments started prior to the cutoff.
+    ///
+    /// Segments written by `materialize_activity_sample` carry the `sample:`
+    /// prefix. They are an intermediate projection of the raw samples and are
+    /// safe to drop once the underlying samples are pruned.
+    pub fn prune_activity_segments_before(&self, cutoff: DateTime<Utc>) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Other("lock poisoned".into()))?;
+        // Millisecond precision, matching how the heartbeat writes `started_at`
+        // (`DateTime::from_timestamp_millis(..).to_rfc3339()`). The comparison
+        // is a plain string comparison, so both sides must use the same
+        // format for it to stay chronological.
+        let cutoff_str = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        let count = conn
+            .execute(
+                "DELETE FROM activity_segments WHERE seg_id LIKE 'sample:%' AND started_at < ?1",
+                params![cutoff_str],
+            )
+            .map_err(StoreError::db)?;
+        Ok(count)
+    }
+
+    /// Drop activity sample identities that no live sample references any more.
+    ///
+    /// `activity_sample_identities` is keyed by the payload hash, so a single
+    /// row backs many samples. Pruning old samples leaves those rows behind
+    /// as pure garbage, and without this they accumulate forever.
+    pub fn prune_orphan_activity_sample_identities(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Other("lock poisoned".into()))?;
+        // The foreign key check on delete looks for referencing rows in
+        // `activity_samples` per removed row, and there is no index on
+        // `identity_id` — that turns a small cleanup into a full table scan
+        // per deleted row. The rows removed here are unreferenced by
+        // definition, so the constraint cannot be violated; relax it for
+        // this statement and restore it right after.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(StoreError::db)?;
+        let deleted = conn.execute(
+            "DELETE FROM activity_sample_identities WHERE id NOT IN (SELECT identity_id FROM activity_samples)",
+            [],
+        );
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(StoreError::db)?;
+        deleted.map_err(StoreError::db)
+    }
+
     /// Prune screenshot artifacts for events older than cutoff timestamp.
     /// Deduplication-safe: only deletes the on-disk blob file if no other artifact references it.
     pub fn prune_screenshot_artifacts_before(
@@ -1366,12 +1439,14 @@ impl SqliteStore {
     /// Perform database maintenance according to the specified retention policy:
     /// 1. Checkpoint WAL (PASSIVE)
     /// 2. Prune done/skipped jobs older than `jobs_retention_hours`
-    /// 3. Prune screenshot artifacts older than `screenshot_retention_days`
-    /// 4. Enforce `max_blob_mb` quota if exceeded
-    /// 5. Enforce `max_total_mb` whole-directory quota (media → metadata → vacuum)
-    /// 6. Sweep orphan blobs
-    /// 7. Optimize FTS index
-    /// 8. Incremental vacuum to reclaim pages
+    /// 3. Prune activity heartbeat samples/segments older than
+    ///    `activity_samples_retention_days`
+    /// 4. Prune screenshot artifacts older than `screenshot_retention_days`
+    /// 5. Enforce `max_blob_mb` quota if exceeded
+    /// 6. Enforce `max_total_mb` whole-directory quota (media → metadata → vacuum)
+    /// 7. Sweep orphan blobs
+    /// 8. Optimize FTS index
+    /// 9. Incremental vacuum to reclaim pages
     pub fn maintenance_with_retention(
         &self,
         retention: &lumen_config::RetentionConfig,
@@ -1404,6 +1479,27 @@ impl SqliteStore {
                     Utc::now() - chrono::Duration::hours(retention.jobs_retention_hours as i64);
                 if let Ok(n) = self.prune_completed_jobs(cutoff) {
                     jobs_pruned = n;
+                }
+            }
+
+            // Raw 5s activity heartbeats and the segments derived from them
+            // grow the database without bound: a single day of use adds
+            // ~17k sample rows. Drop both once they are older than the
+            // configured retention window; `activity_segments` keeps the
+            // aggregated per-app history that the UI reads.
+            if retention.activity_samples_retention_days > 0 {
+                let cutoff =
+                    Utc::now() - chrono::Duration::days(retention.activity_samples_retention_days as i64);
+                if let Ok(n) = self.prune_activity_segments_before(cutoff) {
+                    metadata_pruned += n;
+                }
+                if let Ok(n) = self.prune_activity_samples_before(cutoff) {
+                    metadata_pruned += n;
+                }
+                // Runs after the samples are gone, so the identities they
+                // referenced are now unreferenced.
+                if let Ok(n) = self.prune_orphan_activity_sample_identities() {
+                    metadata_pruned += n;
                 }
             }
 
@@ -5370,6 +5466,15 @@ fn project_activity_event(
     Ok(true)
 }
 
+/// Observation window (ms) used to merge consecutive heartbeat samples into
+/// one activity segment.
+///
+/// It matches the 30s merge window of the fold path: a sample contributes the
+/// edge to its successor only when the gap is shorter than this, so two
+/// samples inside one bucket are guaranteed to be adjacent and merging them
+/// cannot bridge an observation hole.
+const ACTIVITY_SAMPLE_MERGE_WINDOW_MS: i64 = 30_000;
+
 fn materialize_activity_sample(
     tx: &rusqlite::Transaction<'_>,
     stream: &str,
@@ -5382,7 +5487,7 @@ fn materialize_activity_sample(
          WHERE s.source_instance_id=?1 AND s.source_seq=?2",
         params![stream, seq], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).optional().map_err(StoreError::db)?;
-    let Some((id, captured, payload, next)) = sample else {
+    let Some((_id, captured, payload, next)) = sample else {
         return Ok(());
     };
     let started = DateTime::from_timestamp_millis(captured)
@@ -5431,13 +5536,43 @@ fn materialize_activity_sample(
         identity.get("window_id")
     ]))
     .map_err(StoreError::json)?;
+    // Segment id is keyed by the observation window plus the app/window
+    // identity, not by the individual sample. A 5s heartbeat stream would
+    // otherwise create one segment row per sample — ~120k rows per stream —
+    // and the table grew without bound because nothing ever pruned it.
+    //
+    // The 30s bucket is what makes merging safe. Two samples inside one
+    // bucket are less than 30s apart, so their edges are adjacent and the
+    // merged interval is exactly the union of the individual edges: the
+    // summed duration and the covered span stay identical to the
+    // one-row-per-sample layout. Merging across a longer gap would bridge
+    // an observation hole (the heartbeat was missed) and invent active time
+    // the user never spent.
+    let bucket = captured.div_euclid(ACTIVITY_SAMPLE_MERGE_WINDOW_MS);
+    let day = started
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d")
+        .to_string();
+    let seg_identity = format!(
+        "{stream:?}|{window:?}|{app:?}|{bundle:?}|{title:?}|{url:?}|{idle}|{locked}|{day}|{bucket}"
+    );
+    let seg_id = format!("sample:{}", blake3::hash(seg_identity.as_bytes()).to_hex());
     tx.execute(
         "INSERT INTO activity_segments
          (seg_id,day,app_name,bundle_id,window_title,url,started_at,ended_at,duration_ms,is_idle,is_locked,
           category,productivity_level,event_count,updated_at,ls_category_type,source_instance_id,last_source_seq,window_identity)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18)
-         ON CONFLICT(seg_id) DO UPDATE SET ended_at=excluded.ended_at,duration_ms=excluded.duration_ms,updated_at=excluded.updated_at",
-        params![format!("sample:{id}"),started.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string(),
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,CASE WHEN ?9 > 0 THEN 1 ELSE 0 END,?14,?15,?16,?17,?18)
+         ON CONFLICT(seg_id) DO UPDATE SET
+           started_at=MIN(started_at,excluded.started_at),
+           ended_at=MAX(ended_at,excluded.ended_at),
+           duration_ms=duration_ms+excluded.duration_ms,
+           event_count=event_count+(CASE WHEN excluded.duration_ms > 0 THEN 1 ELSE 0 END),
+           category=COALESCE(excluded.category,category),
+           productivity_level=COALESCE(excluded.productivity_level,productivity_level),
+           ls_category_type=COALESCE(excluded.ls_category_type,ls_category_type),
+           last_source_seq=MAX(COALESCE(last_source_seq,-1),COALESCE(excluded.last_source_seq,-1)),
+           updated_at=excluded.updated_at",
+        params![seg_id,day,
           app,bundle,title,url,started.to_rfc3339(),ended.to_rfc3339(),duration,idle as i64,locked as i64,
           class.category,class.level.map(productivity_level_str),Utc::now().to_rfc3339(),ls,stream,seq,window],
     ).map_err(StoreError::db)?;
@@ -6848,6 +6983,182 @@ mod tests {
             .with_timezone(&Utc)
             + chrono::Duration::seconds(offset);
         event
+    }
+
+    #[test]
+    fn sequenced_activity_samples_merge_per_bucket_without_losing_duration() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        // 12 heartbeats, 5s apart, one app. Every heartbeat used to write its
+        // own segment row, which is what grew the table without bound.
+        for seq in 1..=12i64 {
+            store
+                .append_event(sequenced_focus("s", seq, (seq - 1) * 5, "Safari"))
+                .unwrap();
+        }
+        let conn = store.conn.lock().unwrap();
+        let (rows, total): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(1), COALESCE(SUM(duration_ms),0)
+                   FROM activity_segments WHERE seg_id LIKE 'sample:%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            rows < 12,
+            "heartbeats of one app must merge into fewer rows, got {rows}"
+        );
+        assert_eq!(
+            total, 55_000,
+            "merged rows must keep the summed edge duration"
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn sequenced_activity_samples_do_not_bridge_observation_gap() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        // A 60s hole in the heartbeat has to stay a hole: merging across it
+        // would invent a minute of active time the user never spent.
+        store
+            .append_event(sequenced_focus("s", 1, 0, "Safari"))
+            .unwrap();
+        store
+            .append_event(sequenced_focus("s", 2, 60, "Safari"))
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let (rows, total): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(1), COALESCE(SUM(duration_ms),0)
+                   FROM activity_segments WHERE seg_id LIKE 'sample:%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rows, 2, "the two sides of the hole must not merge");
+        assert_eq!(
+            total, 0,
+            "a gap longer than the merge window carries no observed time"
+        );
+        let widest_ms: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(CAST((julianday(ended_at)-julianday(started_at))*86400000 AS INTEGER)),0)
+                   FROM activity_segments WHERE seg_id LIKE 'sample:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            widest_ms <= 30_000,
+            "no merged segment may span more than the merge window: {widest_ms}ms"
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn activity_sample_retention_prunes_old_rows_only() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        for seq in 1..=2i64 {
+            store
+                .append_event(sequenced_focus("s", seq, (seq - 1) * 5, "Safari"))
+                .unwrap();
+        }
+        for seq in 3..=4i64 {
+            store
+                .append_event(sequenced_focus("s", seq, (seq - 1) * 5, "Mail"))
+                .unwrap();
+        }
+        // A folded (non-heartbeat) segment is the real per-app history and
+        // must survive the heartbeat retention.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO activity_segments
+                   (seg_id,day,app_name,window_title,started_at,ended_at,duration_ms,is_idle,updated_at)
+                 VALUES ('auto-keep','2026-09-10','Safari','old',
+                         '2026-09-10T12:00:00.000+00:00','2026-09-10T12:10:00.000+00:00',
+                         600000,0,'2026-09-10T12:10:00.000+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Cutoff between the second and the third heartbeat.
+        let cutoff = DateTime::parse_from_rfc3339("2026-09-10T12:00:07Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(store.prune_activity_samples_before(cutoff).unwrap(), 2);
+
+        let conn = store.conn.lock().unwrap();
+        let samples_left: i64 = conn
+            .query_row("SELECT COUNT(1) FROM activity_samples", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(samples_left, 2, "only the samples before the cutoff go");
+        let identities_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM activity_sample_identities",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(identities_left, 2, "one identity per app");
+        drop(conn);
+
+        // The identity of the pruned Safari samples is now unreferenced.
+        assert_eq!(store.prune_orphan_activity_sample_identities().unwrap(), 1);
+        let conn = store.conn.lock().unwrap();
+        let (identities, referenced): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(1) FROM activity_sample_identities),
+                        (SELECT COUNT(DISTINCT identity_id) FROM activity_samples)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(identities, referenced, "no unreferenced identity may remain");
+        drop(conn);
+
+        // Heartbeat segments older than the cutoff go; folded ones stay.
+        let before: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(1) FROM activity_segments WHERE seg_id LIKE 'sample:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let pruned = store.prune_activity_segments_before(cutoff).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM activity_segments WHERE seg_id LIKE 'sample:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before - after, pruned as i64);
+        let stale: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM activity_segments
+                   WHERE seg_id LIKE 'sample:%' AND started_at < ?1",
+                params![cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, false)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0, "no heartbeat segment older than the cutoff");
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM activity_segments WHERE seg_id = 'auto-keep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1, "folded segments are the durable history");
+        drop(conn);
     }
 
     #[test]

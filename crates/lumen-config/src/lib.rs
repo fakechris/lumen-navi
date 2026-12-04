@@ -608,6 +608,12 @@ pub struct RetentionConfig {
     /// so recent history stays fully searchable even under a tight total cap.
     /// 0 = no floor. Default: 7 days.
     pub metadata_min_age_days: u32,
+    /// Maximum age in days for raw activity heartbeat samples and the
+    /// heartbeat-derived `activity_segments` rows (0 = keep indefinitely).
+    ///
+    /// The activity source emits a heartbeat every few seconds, so a day of
+    /// use adds tens of thousands of rows. Default: 14 days.
+    pub activity_samples_retention_days: u32,
 }
 
 impl Default for RetentionConfig {
@@ -620,6 +626,7 @@ impl Default for RetentionConfig {
             auto_prune: true,
             max_total_mb: 0,
             metadata_min_age_days: 7,
+            activity_samples_retention_days: 14,
         }
     }
 }
